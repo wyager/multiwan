@@ -3,9 +3,11 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use futures::future::join_all;
 use rand::random;
+use socket2::Type;
 use surge_ping::{Client, Config, ICMP, PingIdentifier, PingSequence};
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// Look up an interface's index by name. Returns Err if no such interface
 /// or if the OS reported index 0 (only happens on broken/unsupported setups).
@@ -27,6 +29,8 @@ pub struct IfacePinger {
     /// Resolved lazily so the daemon can start before the iface exists
     /// (e.g. PPPoE not yet up) and recover if it disappears.
     index: Option<NonZeroU32>,
+    /// Owned, never cloned. surge-ping's Client::Drop unconditionally calls
+    /// reply_map.mark_destroyed(), so dropping any clone breaks the original.
     client: Option<Client>,
 }
 
@@ -39,7 +43,7 @@ impl IfacePinger {
         }
     }
 
-    fn ensure_client(&mut self) -> Result<Client> {
+    fn ensure_client(&mut self) -> Result<&Client> {
         let idx = match self.index {
             Some(i) => i,
             None => {
@@ -49,58 +53,57 @@ impl IfacePinger {
             }
         };
         if self.client.is_none() {
+            // SOCK_RAW so IP_BOUND_IF is honored on macOS/FreeBSD; we already
+            // require root to open ICMP raw sockets, so RAW is the right
+            // default. surge-ping falls back to DGRAM if RAW open fails.
             let config = Config::builder()
                 .kind(ICMP::V4)
+                .sock_type_hint(Type::RAW)
                 .interface_index(idx)
                 .build();
             let client = Client::new(&config)
                 .with_context(|| format!("create ICMP socket bound to {}", self.name))?;
             self.client = Some(client);
         }
-        Ok(self.client.as_ref().unwrap().clone())
+        Ok(self.client.as_ref().unwrap())
     }
 
     /// Ping all hosts in parallel. Period succeeds if any one host replies.
     pub async fn probe(&mut self, hosts: &[IpAddr], timeout: Duration) -> bool {
-        let client = match self.ensure_client() {
-            Ok(c) => c,
-            Err(e) => {
-                debug!(iface = %self.name, error = %e, "client init failed; treating period as fail");
-                // Drop both so the next period re-resolves index and rebuilds
-                // the socket (handles iface coming up after daemon start).
-                self.client = None;
-                self.index = None;
-                return false;
-            }
-        };
-        let ident = PingIdentifier(random());
-        let mut tasks = Vec::with_capacity(hosts.len());
-        for (i, host) in hosts.iter().enumerate() {
-            let client = client.clone();
-            let host = *host;
-            let iface = self.name.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut pinger = client.pinger(host, ident).await;
-                pinger.timeout(timeout);
-                let res = pinger.ping(PingSequence(i as u16), &[0u8; 32]).await;
-                match res {
-                    Ok((_, rtt)) => {
-                        debug!(iface = %iface, %host, ?rtt, "ping ok");
-                        true
-                    }
-                    Err(e) => {
-                        debug!(iface = %iface, %host, error = ?e, "ping fail");
-                        false
-                    }
+        // Build the per-host pingers up front, scoped so the &Client borrow
+        // ends before we await the actual ping futures.
+        let pingers: Vec<surge_ping::Pinger> = {
+            let client = match self.ensure_client() {
+                Ok(c) => c,
+                Err(e) => {
+                    debug!(iface = %self.name, error = %e, "client init failed");
+                    self.client = None;
+                    self.index = None;
+                    return false;
                 }
-            }));
-        }
+            };
+            let ident = PingIdentifier(random());
+            let mut pingers = Vec::with_capacity(hosts.len());
+            for host in hosts {
+                pingers.push(client.pinger(*host, ident).await);
+            }
+            pingers
+        };
+
+        let futs = pingers.into_iter().enumerate().map(|(i, mut p)| async move {
+            p.timeout(timeout);
+            p.ping(PingSequence(i as u16), &[0u8; 32]).await
+        });
+        let results = join_all(futs).await;
+
         let mut any_ok = false;
-        for t in tasks {
-            match t.await {
-                Ok(true) => any_ok = true,
-                Ok(false) => {}
-                Err(e) => warn!(iface = %self.name, error = %e, "ping task panicked"),
+        for (host, res) in hosts.iter().zip(results.into_iter()) {
+            match res {
+                Ok((_, rtt)) => {
+                    any_ok = true;
+                    debug!(iface = %self.name, %host, ?rtt, "ping ok");
+                }
+                Err(e) => debug!(iface = %self.name, %host, error = ?e, "ping fail"),
             }
         }
         any_ok

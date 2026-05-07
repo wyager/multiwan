@@ -9,6 +9,7 @@ clap = { version = "4.6.1", features = ["derive"] }
 futures = "0.3.32"
 if-addrs = "0.15.0"
 rand = "0.10.1"
+socket2 = "0.6.3"
 surge-ping = "0.8.4"
 tokio = { version = "1.52.2", features = ["full"] }
 tracing = "0.1.44"

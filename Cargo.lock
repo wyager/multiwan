@@ -428,6 +428,7 @@ dependencies = [
  "futures",
  "if-addrs",
  "rand 0.10.1",
+ "socket2",
  "surge-ping",
  "tokio",
  "tracing",
